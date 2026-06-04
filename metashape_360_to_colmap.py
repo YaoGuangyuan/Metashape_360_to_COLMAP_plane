@@ -353,7 +353,7 @@ def parse_metashape_xml(xml_path: Path) -> Dict[str, Any]:
         sensor_dict[sensor.get("id")] = s
 
     components = chunk.find("components")
-    component_dict: Dict[str, np.ndarray] = {}
+    component_dict: Dict[str, Dict[str, Any]] = {}
     if components is not None:
         for component in components.iter("component"):
             transform = component.find("transform")
@@ -370,10 +370,11 @@ def parse_metashape_xml(xml_path: Path) -> Dict[str, Any]:
                 [float(x) for x in translation.text.split()])
             s = 1.0 if scale is None or scale.text is None else float(scale.text)
 
-            m = np.eye(4)
-            m[:3, :3] = r
-            m[:3, 3] = t / s
-            component_dict[component.get("id")] = m
+            component_dict[component.get("id")] = {
+                "rotation": r,
+                "translation": t,
+                "scale": s
+            }
 
     cameras = chunk.find("cameras")
     if cameras is None:
@@ -416,6 +417,8 @@ def get_direction_rotation_matrix(direction: str) -> np.ndarray:
 
 def direction_yaw_deg(direction: str) -> float:
     """Canonical yaw (deg) for each crop; keep shared between remap and extrinsics."""
+    if direction.startswith("yaw_"):
+        return float(direction.split("_")[1])
     yaw_angles = {
         "top": 0.0,
         "front": 0.0,
@@ -424,11 +427,16 @@ def direction_yaw_deg(direction: str) -> float:
         "left": 90.0,
         "bottom": 0.0,
     }
-    return yaw_angles[direction]
+    return yaw_angles.get(direction, 0.0)
 
 
 def direction_pitch_deg(direction: str) -> float:
     """Canonical pitch (deg) for each crop; 90° for top, -90° for bottom, 0° for others."""
+    if direction.startswith("yaw_"):
+        parts = direction.split("_")
+        if len(parts) >= 4 and parts[2] == "pitch":
+            return float(parts[3])
+        return 0.0
     pitch_angles = {
         "top": 90.0,
         "front": 0.0,
@@ -437,7 +445,7 @@ def direction_pitch_deg(direction: str) -> float:
         "left": 0.0,
         "bottom": -90.0,
     }
-    return pitch_angles[direction]
+    return pitch_angles.get(direction, 0.0)
 
 
 def quaternion_from_matrix(R: np.ndarray) -> np.ndarray:
@@ -1017,6 +1025,8 @@ def convert_metashape_to_colmap(
     overexposure_threshold: int = 250,
     overexposure_dilate: int = 5,
     output_format: Optional[str] = None,
+    horizontal_slices: int = 0,
+    keep_top_bottom: bool = False,
 ) -> Dict[str, Any]:
     """Convert Metashape equirectangular data to COLMAP format.
     
@@ -1123,13 +1133,35 @@ def convert_metashape_to_colmap(
     processed_images = 0
     processed_cameras = 0
     num_skipped = 0
-    all_directions = ["top", "front", "right", "back", "left", "bottom"]
-    if skip_directions is None:
-        skip_directions = []
-    directions = [d for d in all_directions if d not in skip_directions]
+
+    if horizontal_slices > 0:
+        directions = []
+        if keep_top_bottom:
+            if "top" not in (skip_directions or []):
+                directions.append("top")
+        
+        step = 360.0 / horizontal_slices
+        for i in range(horizontal_slices):
+            yaw = -i * step
+            # normalize to (-180, 180]
+            yaw = (yaw + 180) % 360 - 180
+            if yaw == -180.0: yaw = 180.0
+            yaw_str = f"{yaw:g}".replace("-0", "0")
+            dir_name = f"yaw_{yaw_str}_pitch_0"
+            directions.append(dir_name)
+            
+        if keep_top_bottom:
+            if "bottom" not in (skip_directions or []):
+                directions.append("bottom")
+    else:
+        all_directions = ["top", "front", "right", "back", "left", "bottom"]
+        if skip_directions is None:
+            skip_directions = []
+        directions = [d for d in all_directions if d not in skip_directions]
     
     if verbose and skip_directions:
         print(f"  Skipping directions: {skip_directions}")
+    if verbose:
         print(f"  Using directions: {directions}")
 
     # Collect all crop tasks for parallel processing
@@ -1184,14 +1216,28 @@ def convert_metashape_to_colmap(
             continue
 
         transform = np.array([float(x) for x in transform_elem.text.split()]).reshape((4, 4))
+        
+        R_c2chunk = transform[:3, :3]
+        t_c2chunk = transform[:3, 3]
 
         component_id = camera.get("component_id")
         if component_id in component_dict:
-            transform = component_dict[component_id] @ transform
+            comp = component_dict[component_id]
+            r = comp["rotation"]
+            t = comp["translation"]
+            s = comp["scale"]
+            
+            R_c2w = r @ R_c2chunk
+            t_c2w = s * (r @ t_c2chunk) + t
+            
             if verbose and processed_cameras == 0:
                 print(f"First camera '{camera_label}' component_id: {component_id} (found in component_dict)")
-        elif verbose and processed_cameras == 0:
-            print(f"First camera '{camera_label}' component_id: {component_id} (NOT found in component_dict)")
+                print(f"  Applied component transform with scale: {s}")
+        else:
+            R_c2w = R_c2chunk
+            t_c2w = t_c2chunk
+            if verbose and processed_cameras == 0:
+                print(f"First camera '{camera_label}' component_id: {component_id} (NOT found in component_dict)")
 
         src_image_path = image_filename_map[camera_label]
         try:
@@ -1204,15 +1250,11 @@ def convert_metashape_to_colmap(
             num_skipped += 1
             continue
 
-        R_c2w = transform[:3, :3]
-        t_c2w = transform[:3, 3]
-
         base_name = Path(camera_label).stem
 
         # Debug output for first valid camera
         if verbose and processed_cameras == 0:
             print(f"First valid camera '{camera_label}':")
-            print(f"  Raw transform (after component): \n{transform}")
             print(f"  R_c2w:\n{R_c2w}")
             print(f"  t_c2w: {t_c2w}")
 
@@ -1474,12 +1516,19 @@ def convert_metashape_to_colmap(
                 print("  Multiple components detected; using the first component transform")
 
         if comp_transform is not None and not skip_component_transform_for_ply:
+            r = comp_transform["rotation"]
+            t = comp_transform["translation"]
+            s = comp_transform["scale"]
+            
             if verbose:
                 print(f"  Component transform being applied to points:")
-                print(f"    Comp transform:\n{comp_transform}")
-            points_h = np.hstack([points3d, np.ones((len(points3d), 1))])
+                print(f"    Scale: {s}")
+            
             points3d_original = points3d.copy()
-            points3d = (comp_transform @ points_h.T).T[:, :3]
+            # If the PLY is already in World coordinates, applying the component transform again will double-scale it.
+            # Usually skip_component_transform_for_ply should be True if exported in World coordinates.
+            points3d = s * (points3d @ r.T) + t
+            
             if verbose:
                 print(f"    First 3 points before: {points3d_original[:3]}")
                 print(f"    First 3 points after: {points3d[:3]}")
@@ -1795,6 +1844,18 @@ def main() -> int:
         choices=["auto", "jpg", "jpeg", "png", "tiff", "tif", "webp"],
         help="Output image format. 'auto' (default) uses the same format as input images, preserving bit depth and alpha channel when applicable."
     )
+    parser.add_argument(
+        "--horizontal-slices",
+        type=int,
+        default=int(config["horizontal-slices"]) if "horizontal-slices" in config else 0,
+        help="Number of horizontal slices. If > 0, overrides the default 6-face cubemap and slices horizontally into N views."
+    )
+    parser.add_argument(
+        "--keep-top-bottom",
+        action="store_true",
+        default=config.get("keep-top-bottom", False) if isinstance(config.get("keep-top-bottom"), bool) else False,
+        help="When using --horizontal-slices, also include top and bottom views."
+    )
 
     args = parser.parse_args()
     
@@ -1879,6 +1940,8 @@ def main() -> int:
             overexposure_threshold=args.overexposure_threshold,
             overexposure_dilate=args.overexposure_dilate,
             output_format=args.output_format,
+            horizontal_slices=args.horizontal_slices,
+            keep_top_bottom=args.keep_top_bottom,
         )
         if not args.quiet:
             print("\nConversion complete!")

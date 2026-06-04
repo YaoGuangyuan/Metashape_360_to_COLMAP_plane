@@ -43,6 +43,8 @@ DEFAULTS = {
     "rotate_z180": False,
     "language": "EN",
     "output_format": "auto",
+    "horizontal_slices": 0,
+    "keep_top_bottom": False,
 }
 
 VALID_DIRECTIONS = ["top", "front", "right", "back", "left", "bottom"]
@@ -74,6 +76,8 @@ UI_TEXT = {
         "range_end": "End:",
         "yaw_offset": "Yaw Offset:",
         "output_format": "Output Format:",
+        "horizontal_slices": "Horizontal Slices:",
+        "keep_top_bottom": "Keep Top/Bottom views",
         "skip_section": "Skip Directions",
         "skip_note": "(Skip cubemap generation for selected directions)",
         "mask_section": "Mask Generation",
@@ -134,6 +138,8 @@ UI_TEXT = {
         "tip_overexp_threshold": "Treat pixels as overexposed when all RGB channels exceed this value",
         "tip_overexp_dilate": "Dilation amount to cover fringe artifacts around masks (pixels)",
         "tip_flip_vertical": "Flip Y-axis during equirectangular image sampling",
+        "tip_horizontal_slices": "Number of horizontal slices. If > 0, overrides the default 6-face cubemap and slices horizontally.",
+        "tip_keep_top_bottom": "Also generate top and bottom views when horizontal slices is > 0",
     },
     "JP": {
         "app_title": "Metashape 360° to COLMAP コンバーター",
@@ -154,6 +160,8 @@ UI_TEXT = {
         "range_end": "終了:",
         "yaw_offset": "Yawオフセット:",
         "output_format": "出力形式:",
+        "horizontal_slices": "水平分割数:",
+        "keep_top_bottom": "上下ビューを保持",
         "skip_section": "スキップ方向",
         "skip_note": "(選択した方向のCubemap生成をスキップします)",
         "mask_section": "マスク生成",
@@ -214,6 +222,8 @@ UI_TEXT = {
         "tip_overexp_threshold": "全RGBチャンネルがこの値を超えるピクセルを露出オーバーとみなす",
         "tip_overexp_dilate": "マスク周辺のフリンジアーティファクトをカバーする膨張量 (pixels)",
         "tip_flip_vertical": "Equirectangular画像サンプリング時のY軸反転",
+        "tip_horizontal_slices": "水平方向の分割数。0より大きい場合、デフォルトの6面キューブマップではなく水平方向に分割します",
+        "tip_keep_top_bottom": "水平分割数が0より大きい場合でも上下のビューを生成します",
     },
 }
 
@@ -296,6 +306,8 @@ class Metashape360GUI:
         self.var_num_workers = tk.IntVar(value=DEFAULTS["num_workers"])
         self.var_yaw_offset = tk.DoubleVar(value=DEFAULTS["yaw_offset"])
         self.var_output_format = tk.StringVar(value=DEFAULTS["output_format"])
+        self.var_horizontal_slices = tk.IntVar(value=DEFAULTS.get("horizontal_slices", 0))
+        self.var_keep_top_bottom = tk.BooleanVar(value=DEFAULTS.get("keep_top_bottom", False))
         
         # Direction skip checkboxes
         self.var_skip_directions = {d: tk.BooleanVar(value=False) for d in VALID_DIRECTIONS}
@@ -478,6 +490,17 @@ class Metashape360GUI:
                                      values=["auto", "jpg", "png", "tiff", "webp"], width=15, state="readonly")
         format_combo.grid(row=4, column=1, sticky="w", padx=5, pady=3)
         ToolTip(format_combo, self.t("tip_output_format"))
+
+        ttk.Label(proc_tab, text=self.t("horizontal_slices")).grid(row=5, column=0, sticky="w", padx=5)
+        hs_spin = ttk.Spinbox(proc_tab, from_=0, to=36, increment=1,
+                              textvariable=self.var_horizontal_slices, width=10)
+        hs_spin.grid(row=5, column=1, sticky="w", padx=5, pady=3)
+        ToolTip(hs_spin, self.t("tip_horizontal_slices"))
+
+        keep_tb_cb = ttk.Checkbutton(proc_tab, text=self.t("keep_top_bottom"),
+                                     variable=self.var_keep_top_bottom)
+        keep_tb_cb.grid(row=5, column=2, columnspan=2, sticky="w", padx=5, pady=3)
+        ToolTip(keep_tb_cb, self.t("tip_keep_top_bottom"))
 
         # Skip directions tab
         directions_inner = ttk.Frame(skip_tab)
@@ -761,6 +784,11 @@ class Metashape360GUI:
         cmd.extend(["--num-workers", str(self.var_num_workers.get())])
         cmd.extend(["--yaw-offset", str(self.var_yaw_offset.get())])
         cmd.extend(["--output-format", self.var_output_format.get()])
+        
+        if self.var_horizontal_slices.get() > 0:
+            cmd.extend(["--horizontal-slices", str(self.var_horizontal_slices.get())])
+            if self.var_keep_top_bottom.get():
+                cmd.append("--keep-top-bottom")
         
         # Range
         if self.var_range_enabled.get():
@@ -1050,6 +1078,8 @@ class Metashape360GUI:
             f"num-workers={self.var_num_workers.get()}",
             f"yaw-offset={self.var_yaw_offset.get()}",
             f"output-format={self.var_output_format.get()}",
+            f"horizontal-slices={self.var_horizontal_slices.get()}",
+            f"keep-top-bottom={self.var_keep_top_bottom.get()}",
             "",
         ])
         
@@ -1098,6 +1128,10 @@ class Metashape360GUI:
     
     def load_config_from_path(self, filepath):
         """Load configuration from specified path."""
+        # Boolean values
+        def parse_bool(val):
+            return val.lower() in ("true", "1", "yes")
+        
         config = {}
         try:
             with open(filepath, "r", encoding="utf-8") as f:
@@ -1136,6 +1170,10 @@ class Metashape360GUI:
             self.var_yaw_offset.set(float(config["yaw-offset"]))
         if "output-format" in config:
             self.var_output_format.set(config["output-format"])
+        if "horizontal-slices" in config:
+            self.var_horizontal_slices.set(int(config["horizontal-slices"]))
+        if "keep-top-bottom" in config:
+            self.var_keep_top_bottom.set(parse_bool(config["keep-top-bottom"]))
         
         if "range-images" in config and config["range-images"]:
             parts = config["range-images"].split("-")
@@ -1149,10 +1187,6 @@ class Metashape360GUI:
             skip_list = [d.strip().lower() for d in config["skip-directions"].split(",") if d.strip()]
             for d in VALID_DIRECTIONS:
                 self.var_skip_directions[d].set(d in skip_list)
-        
-        # Boolean values
-        def parse_bool(val):
-            return val.lower() in ("true", "1", "yes")
         
         if "generate-masks" in config:
             self.var_generate_masks.set(parse_bool(config["generate-masks"]))
